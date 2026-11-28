@@ -1,28 +1,9 @@
+const { transferSchemaSql, createTransferRepository, transferClosingTotals, transferRecordsByDateRange } = require('./modules/transfers/transfer.repository');
+const { createTransferService } = require('./modules/transfers/transfer.service');
+const { registerTransferRoutes } = require('./modules/transfers/transfer.controller');
+
 async function initializeStoreOperations(pool) {
-    await pool.query(`
-        CREATE TABLE IF NOT EXISTS cash_transfers (
-            id UUID PRIMARY KEY,
-            session_id VARCHAR(80) NOT NULL REFERENCES app_sessions(session_id),
-            principal BIGINT NOT NULL CHECK (principal > 0),
-            fee BIGINT NOT NULL CHECK (fee >= 0),
-            cash_received BIGINT NOT NULL CHECK (cash_received >= principal + fee),
-            bank TEXT NOT NULL DEFAULT '',
-            reference TEXT NOT NULL DEFAULT '',
-            note TEXT NOT NULL DEFAULT '',
-            created_by INTEGER NOT NULL REFERENCES app_users(id),
-            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-            cancelled_at TIMESTAMPTZ,
-            cancel_reason TEXT
-        );
-        CREATE INDEX IF NOT EXISTS cash_transfers_session_idx ON cash_transfers (session_id, created_at DESC);
-        CREATE INDEX IF NOT EXISTS cash_transfers_created_idx ON cash_transfers (created_at);
-        ALTER TABLE cash_transfers ADD COLUMN IF NOT EXISTS service_type TEXT NOT NULL DEFAULT 'TRANSFER'
-            CHECK (service_type IN ('TRANSFER', 'ELECTRICITY'));
-        ALTER TABLE cash_transfers ADD COLUMN IF NOT EXISTS rounding BIGINT NOT NULL DEFAULT 0
-            CHECK (rounding >= 0 AND rounding < 100 AND rounding <= fee AND (service_type = 'ELECTRICITY' OR rounding = 0));
-        CREATE UNIQUE INDEX IF NOT EXISTS cash_transfers_bank_reference_idx
-            ON cash_transfers (lower(bank), lower(reference)) WHERE service_type = 'TRANSFER' AND reference <> '' AND cancelled_at IS NULL;
-        DROP INDEX IF EXISTS cash_transfers_reference_idx;
+    await pool.query(`${transferSchemaSql}
         CREATE TABLE IF NOT EXISTS transfer_settings (
             singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
             default_fee BIGINT NOT NULL CHECK (default_fee >= 0)
@@ -113,41 +94,6 @@ function clean(value, limit = 250) {
     return result;
 }
 
-function transfer(row) {
-    return {
-        id: row.id, serviceType: row.service_type || 'TRANSFER', principal: Number(row.principal), fee: Number(row.fee),
-        rounding: Number(row.rounding || 0),
-        cashReceived: Number(row.cash_received), change: Number(row.cash_received) - Number(row.principal) - Number(row.fee),
-        bank: row.bank, reference: row.reference, note: row.note, createdAt: row.created_at,
-        cancelledAt: row.cancelled_at, cancelReason: row.cancel_reason,
-        staff: row.staff || '',
-    };
-}
-
-async function transferClosingTotals(client, sessionId, serviceType = 'TRANSFER') {
-    const { rows: [row] } = await client.query(`
-        SELECT COUNT(*) AS records, COUNT(*) FILTER (WHERE cancelled_at IS NULL) AS count,
-               SUM(principal) FILTER (WHERE cancelled_at IS NULL) AS principal,
-               SUM(fee) FILTER (WHERE cancelled_at IS NULL) AS fee,
-               SUM(rounding) FILTER (WHERE cancelled_at IS NULL) AS rounding,
-               SUM(cash_received) FILTER (WHERE cancelled_at IS NULL) AS cash,
-               SUM(cash_received - principal - fee) FILTER (WHERE cancelled_at IS NULL) AS change
-        FROM cash_transfers WHERE session_id = $1 AND service_type = $2
-    `, [sessionId, serviceType]);
-    return Object.fromEntries(Object.entries(row).map(([key, value]) => [key, Number(value)]));
-}
-
-async function transferRecordsByDateRange(client, startDate, endDate) {
-    const { rows } = await client.query(`
-        SELECT t.*, COALESCE(u.display_name, u.username, 'system') AS staff
-        FROM cash_transfers t LEFT JOIN app_users u ON u.id = t.created_by
-        WHERE t.created_at >= ($1::date::timestamp AT TIME ZONE 'Asia/Bangkok')
-          AND t.created_at < ($2::date::timestamp AT TIME ZONE 'Asia/Bangkok')
-        ORDER BY t.created_at DESC, t.id DESC
-    `, [startDate, endDate]);
-    return rows.map(transfer);
-}
-
 function itemQuantities(value, key, minimum, maximum = 1000000) {
     if (!Array.isArray(value) || value.length === 0 || value.length > 200) {
         throw problem(400, 'กรุณากรอกสินค้า 1–200 รายการ');
@@ -176,9 +122,6 @@ function registerStoreOperations(app, { pool, requireOwner, ensureOpenAppSession
         try {
             await handler(req, res);
         } catch (error) {
-            if (error.constraint === 'cash_transfers_bank_reference_idx') {
-                return res.status(409).json({ error: 'เลขอ้างอิงนี้มีรายการรับโอนแล้ว' });
-            }
             if (!error.statusCode) console.error(error.message);
             res.status(error.statusCode || 500).json({
                 error: error.statusCode ? error.message : 'ระบบบันทึกข้อมูลขัดข้อง กรุณาลองอีกครั้ง',
@@ -233,105 +176,9 @@ function registerStoreOperations(app, { pool, requireOwner, ensureOpenAppSession
         res.json(settings);
     }));
 
-    app.put('/api/transfer-settings', requireOwner, route(async (req, res) => {
-        const defaultFee = satang(req.body.defaultFee);
-        await transaction(async (client) => {
-            await client.query(`
-                INSERT INTO transfer_settings (default_fee) VALUES ($1)
-                ON CONFLICT (singleton) DO UPDATE SET default_fee = EXCLUDED.default_fee
-            `, [defaultFee]);
-            await logAudit(client, req, 'UPDATE', 'TRANSFER_SETTINGS', 'default_fee', null, null, { defaultFee });
-        });
-        res.json({ defaultFee });
-    }));
-
-    for (const serviceType of ['TRANSFER', 'ELECTRICITY']) {
-        const transferPath = `/api/app-sessions/:sessionId/${serviceType === 'ELECTRICITY' ? 'electricity' : 'transfers'}`;
-        const transferListSql = `SELECT t.*, COALESCE(u.display_name, u.username) AS staff
-            FROM cash_transfers t JOIN app_users u ON u.id = t.created_by`;
-        const resetTransferCheck = (client, sessionId) => client.query(
-            "DELETE FROM app_session_closing_checks WHERE session_id = $1 AND section = $2", [sessionId, serviceType],
-        );
-
-        app.get(transferPath, requireOwner, route(async (req, res) => {
-            const [totals, records, settings] = await Promise.all([
-                transferClosingTotals(pool, req.params.sessionId, serviceType),
-                pool.query(`${transferListSql} WHERE session_id = $1 AND service_type = $2 ORDER BY created_at DESC, id DESC LIMIT 100`, [req.params.sessionId, serviceType]),
-                pool.query('SELECT default_fee, electricity_fee FROM transfer_settings'),
-            ]);
-            res.json({ totals, records: records.rows.map(transfer), defaultFee: Number(settings.rows[0]?.[serviceType === 'ELECTRICITY' ? 'electricity_fee' : 'default_fee'] ?? 0) });
-        }));
-
-        app.post(transferPath, requireOwner, route(async (req, res) => {
-            const id = identifier(req.body.id);
-            const principal = satang(req.body.principal, 1);
-            const fee = satang(req.body.fee);
-            // fee remains total shop income so existing reports reconcile; rounding is its explicit breakdown.
-            const rounding = satang(req.body.rounding ?? 0);
-            if (rounding > 99 || rounding > fee || (serviceType !== 'ELECTRICITY' && rounding !== 0)) {
-                throw problem(400, 'ส่วนปัดเศษไม่ถูกต้อง');
-            }
-            if (req.body.rounding !== undefined && serviceType === 'ELECTRICITY' &&
-                rounding !== (100 - (principal + fee - rounding) % 100) % 100) {
-                throw problem(400, 'ยอดจ่ายค่าไฟต้องปัดยอดรวมขึ้นเป็นบาทเต็ม');
-            }
-            const cash = satang(req.body.cashReceived);
-            const bank = clean(req.body.bank, 60);
-            const reference = clean(req.body.reference, 100);
-            const note = clean(req.body.note);
-            if (cash < principal + fee) throw problem(400, 'เงินสดรับต่ำกว่ายอดที่ต้องเก็บ');
-            if (serviceType === 'TRANSFER' && reference && !bank) throw problem(400, 'กรุณาระบุธนาคารพร้อมเลขอ้างอิง');
-
-            const record = await transaction(async (client) => {
-                const session = await ensureOpenAppSession(req.params.sessionId, client);
-                const { rows: [row] } = await client.query(`
-                    INSERT INTO cash_transfers (id, session_id, principal, fee, cash_received, bank, reference, note, created_by, service_type, rounding)
-                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
-                    ON CONFLICT (id) DO NOTHING RETURNING *
-                `, [id, session.session_id, principal, fee, cash, bank, reference, note, req.user.id, serviceType, rounding]);
-                if (!row) {
-                    const { rows: [existing] } = await client.query(`${transferListSql} WHERE t.id = $1`, [id]);
-                    if (existing.service_type !== serviceType || existing.session_id !== session.session_id || existing.created_by !== req.user.id ||
-                        Number(existing.principal) !== principal || Number(existing.fee) !== fee || Number(existing.rounding) !== rounding ||
-                        Number(existing.cash_received) !== cash || existing.bank !== bank ||
-                        existing.reference !== reference || existing.note !== note) {
-                        throw problem(409, 'รหัสนี้ถูกใช้บันทึกรายการแล้ว');
-                    }
-                    return transfer(existing);
-                }
-                await resetTransferCheck(client, session.session_id);
-                const result = transfer(row);
-                await logAudit(client, req, 'CREATE', serviceType === 'ELECTRICITY' ? 'ELECTRICITY_PAYMENT' : 'CASH_TRANSFER', id, null, null, result);
-                return result;
-            });
-            res.status(201).json(record);
-        }));
-
-        app.post(`${transferPath}/:id/cancel`, requireOwner, route(async (req, res) => {
-            const id = identifier(req.params.id);
-            const reason = clean(req.body.reason);
-            if (!reason) throw problem(400, 'กรุณาระบุเหตุผลที่ยกเลิก');
-            const record = await transaction(async (client) => {
-                const session = await ensureOpenAppSession(req.params.sessionId, client);
-                const { rows: [before] } = await client.query(
-                    'SELECT * FROM cash_transfers WHERE session_id = $1 AND id = $2 AND service_type = $3 FOR UPDATE', [session.session_id, id, serviceType],
-                );
-                if (!before) throw problem(404, serviceType === 'ELECTRICITY' ? 'ไม่พบรายการจ่ายค่าไฟ' : 'ไม่พบรายการรับโอน');
-                if (before.cancelled_at) return transfer(before);
-                const { rows: [row] } = await client.query(
-                    'UPDATE cash_transfers SET cancelled_at = NOW(), cancel_reason = $2 WHERE id = $1 RETURNING *', [id, reason],
-                );
-                await resetTransferCheck(client, session.session_id);
-                await logAudit(client, req, 'CANCEL', serviceType === 'ELECTRICITY' ? 'ELECTRICITY_PAYMENT' : 'CASH_TRANSFER', id, reason, transfer(before), transfer(row));
-                return transfer(row);
-            });
-            res.json(record);
-        }));
-
-    }
-
-    const transferListSql = `SELECT t.*, COALESCE(u.display_name, u.username) AS staff
-        FROM cash_transfers t JOIN app_users u ON u.id = t.created_by`;
+    const transferRepository = createTransferRepository({ pool, ensureOpenAppSession, logAudit });
+    const transferService = createTransferService(transferRepository);
+    registerTransferRoutes(app, { requireOwner, service: transferService });
 
     app.get('/api/tax-report', requireOwner, route(async (req, res) => {
         const start = monthStart(req.query.month);
@@ -346,13 +193,12 @@ function registerStoreOperations(app, { pool, requireOwner, ensureOpenAppSession
                 GROUP BY s.channel ORDER BY s.channel`, [start]),
             pool.query(`SELECT COUNT(*)::int AS count, COALESCE(SUM(amount * 100), 0) AS amount
                 FROM mobile_topup_orders WHERE ${inMonth('created_at')} AND paid AND topped_up AND status <> 'CANCELLED'`, [start]),
-            pool.query(`${transferListSql} WHERE ${inMonth('t.created_at')}
-                ORDER BY t.created_at DESC, t.id DESC`, [start]),
+            transferRepository.listByMonth(start),
             pool.query('SELECT reviewed, note, updated_at AS "updatedAt" FROM tax_period_notes WHERE month = $1', [start]),
         ]);
         res.json({
             sales: [...sales.rows, { channel: 'TOPUP', ...topups.rows[0] }].map((row) => ({ ...row, amount: Number(row.amount) })),
-            transfers: transfers.rows.map(transfer),
+            transfers,
             review: review.rows[0] ?? { reviewed: false, note: '' },
         });
     }));

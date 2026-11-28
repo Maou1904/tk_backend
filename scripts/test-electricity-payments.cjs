@@ -102,6 +102,10 @@ async function start() {
     await api('/api/store-settings', settings, 'PUT');
     assert.equal((await api(electricityRoute)).defaultFee, 1550);
     assert.equal((await api(route)).defaultFee, defaults.defaultFee);
+    await api('/api/transfer-settings', { defaultFee: 1425 }, 'PUT');
+    assert.equal((await api(route)).defaultFee, 1425);
+    assert.equal((await api(electricityRoute)).defaultFee, 1550);
+    await api('/api/transfer-settings', { defaultFee: defaults.defaultFee }, 'PUT');
     await api('/api/store-settings', { ...settings, electricityFee: -1 }, 'PUT', 400);
     const ownerToken = token;
     await api('/api/users', { username: 'electricity_staff', displayName: 'Staff QA', password, role: 'user' }, 'POST', 201);
@@ -114,6 +118,8 @@ async function start() {
     await api(electricityRoute, { ...payment, cashReceived: 125005 }, 'POST', 400);
     await api(electricityRoute, { ...payment, principal: 123.45 }, 'POST', 400);
     const record = await api(electricityRoute, payment, 'POST', 201);
+    assert.equal(Object.hasOwn(record, 'sessionId'), false);
+    assert.equal(Object.hasOwn(record, 'createdBy'), false);
     assert.equal(record.serviceType, 'ELECTRICITY');
     assert.equal(record.change, 4994);
     await api(electricityRoute, payment, 'POST', 201);
@@ -185,7 +191,18 @@ async function start() {
         assert.equal(result.change, 0);
         assert.equal((result.principal + result.fee) % 100, 0);
     }
-    console.log('PASS: legacy migration, electricity settings/permissions, original principal retained, rounded collection/change, whole-baht/no-fee/fractional-fee boundaries, validation, idempotency, cancellation, fee revenue and rounding audit, reporting/closing and restart persistence');
+    // Financial writes, closing invalidation and audit must remain one transaction after layering.
+    await api(`/api/app-sessions/${sessionId}/closing-checks/ELECTRICITY`, { confirmed: true }, 'PATCH');
+    await client.query(`CREATE FUNCTION fail_transfer_test_audit() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN RAISE EXCEPTION 'forced local audit failure'; END; $$;
+        CREATE TRIGGER fail_transfer_test_audit BEFORE INSERT ON audit_logs
+        FOR EACH ROW WHEN (NEW.entity_type = 'ELECTRICITY_PAYMENT' AND NEW.after_data->>'note' = 'force-audit-rollback')
+        EXECUTE FUNCTION fail_transfer_test_audit()`);
+    const failedId = crypto.randomUUID();
+    await api(electricityRoute, { ...roundedPayment, id: failedId, note: 'force-audit-rollback' }, 'POST', 500);
+    assert.equal((await client.query('SELECT COUNT(*)::int AS count FROM cash_transfers WHERE id = $1', [failedId])).rows[0].count, 0);
+    assert.equal((await api(`/api/app-sessions/${sessionId}/closing-summary`)).checks.find(check => check.section === 'ELECTRICITY').confirmed, true);
+    console.log('PASS: legacy migration/fee endpoint, owner permissions, public response contract, original principal/rounded collection, boundaries, validation, retries, cancellation, audit/reporting/closing, restart persistence and rollback when audit fails');
 })().catch(error => { console.error(error.message); process.exitCode = 1; }).finally(async () => {
     await stop();
     if (client) await client.end();
