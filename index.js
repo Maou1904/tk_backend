@@ -6,6 +6,7 @@ const crypto = require('crypto');
 const { initializeStoreOperations, registerStoreOperations, transferClosingTotals, transferRecordsByDateRange } = require('./store-operations');
 const { createGasVoiceAI, registerGasVoiceAI, registerGasVoiceWorker } = require('./gas-voice-ai');
 const { registerLotteryStockReset } = require('./lottery-stock-reset');
+const { registerPosVoiceCart } = require('./modules/pos/pos-voice-cart');
 
 const app = express();
 app.use(cors());
@@ -2094,6 +2095,7 @@ const gasVoiceAI = createGasVoiceAI();
 registerGasVoiceWorker(app, gasVoiceAI);
 app.use('/api', requireAuth);
 registerGasVoiceAI(app, gasVoiceAI);
+registerPosVoiceCart(app, { pool, ensureCartSession, getCartResponse });
 registerLotteryStockReset(app, { pool, requireOwner, adjustLotteryStock, logAudit });
 registerStoreOperations(app, { pool, requireOwner, ensureOpenAppSession, adjustProductStock, logAudit });
 

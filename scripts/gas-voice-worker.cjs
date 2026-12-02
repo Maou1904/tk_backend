@@ -73,7 +73,7 @@ async function main() {
         heartbeatBusy = true;
         try {
             await interpreter.check(controller.signal);
-            const result = await relay('heartbeat', { workerId, ready: interpreter.ready() }, 5000);
+            const result = await relay('heartbeat', { workerId, ready: interpreter.ready(), capabilities: ['gas', 'pos'] }, 5000);
             connected = result.ready === true;
         } catch { connected = false; }
         finally { heartbeatBusy = false; saveStatus(); }
@@ -102,7 +102,7 @@ async function main() {
                 if (!job) continue;
                 const started = Date.now();
                 try {
-                    const extraction = await interpreter.extract(job.text, controller.signal);
+                    const extraction = await interpreter.extract(job.text, controller.signal, job.kind || 'gas');
                     await relay('result', { workerId, id: job.id, extraction }, 3000);
                     log('completed', { durationMs: Date.now() - started });
                 } catch {

@@ -32,8 +32,8 @@ function start(config) {
     server = await new Promise(resolve => { const s = app.listen(0, '127.0.0.1', () => resolve(s)); });
     const base = `http://127.0.0.1:${server.address().port}`;
     const config = path.join(runtime, 'config.env'); fs.writeFileSync(config, `GAS_VOICE_API_URL=${base}\n`);
-    const parse = async text => {
-        const start = Date.now(); const res = await fetch(base + '/api/gas/voice/parse', { method: 'POST', headers: { Authorization: 'Bearer local-qa', 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    const parse = async (text, kind = 'gas') => {
+        const start = Date.now(); const res = await fetch(base + `/api/${kind}/voice/parse`, { method: 'POST', headers: { Authorization: 'Bearer local-qa', 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
         return { status: res.status, body: await res.json(), durationMs: Date.now() - start };
     };
     const offline = await parse('ปตท ถังใหญ่ 1 ถัง'); assert.equal(offline.status, 503); assert(offline.durationMs < 500);
@@ -59,6 +59,11 @@ function start(config) {
     assert.deepEqual(plateOrder.body.draft.items, [{ sizeKg: 15, quantity: 1 }]);
     assert.equal(plateOrder.body.draft.phone, undefined);
     console.log('PASS: registration remains in the real model delivery destination');
+    assert.equal(service.status('pos').enabled, true);
+    const retail = await parse('ถ่านดำ 2 ถุง', 'pos');
+    assert.equal(retail.status, 200);
+    assert.deepEqual(retail.body.draft.items, [{ name: 'ถ่านดำ', quantity: 2, unit: 'ถุง' }]);
+    console.log('PASS: signed real worker advertises POS support and returns retail product/count/unit through the authenticated relay');
     // Unexpected loss of the process must expire readiness, without a shutdown message.
     const killed = once(child, 'exit'); child.kill(); await killed; await waitReady(false);
     assert.equal((await parse('ปตท ถังใหญ่ 1 ถัง')).status, 503);

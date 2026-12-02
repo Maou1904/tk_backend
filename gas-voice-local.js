@@ -1,4 +1,5 @@
 const { schema, instructions, validateExtraction } = require('./gas-voice-schema');
+const pos = require('./pos-voice-schema');
 const MODEL = 'qwen3:4b';
 function createLocalInterpreter({ fetchImpl = fetch } = {}) {
     let healthy = false;
@@ -10,14 +11,16 @@ function createLocalInterpreter({ fetchImpl = fetch } = {}) {
         if (!response.ok) throw new Error('Local model unavailable');
         return response.json();
     }
-    async function extract(text, signal, timeout = 3500) {
+    async function extract(text, signal, timeout = 3500, kind = 'gas') {
         if (typeof text !== 'string' || !text.trim() || text.length > 1000) throw new Error('Invalid voice text');
-        const result = await call('chat', { model: MODEL, stream: false, think: false, format: schema, keep_alive: '10m',
+        if (!['gas', 'pos'].includes(kind)) throw new Error('Invalid voice kind');
+        const extractor = kind === 'pos' ? pos : { schema, instructions, validateExtraction };
+        const result = await call('chat', { model: MODEL, stream: false, think: false, format: extractor.schema, keep_alive: '10m',
             options: { temperature: 0, num_predict: 384, num_ctx: 4096 },
-            messages: [{ role: 'system', content: instructions }, { role: 'user', content: text.trim() }] }, signal, timeout);
+            messages: [{ role: 'system', content: extractor.instructions }, { role: 'user', content: text.trim() }] }, signal, timeout);
         if (result.done_reason !== 'stop') throw new Error('Incomplete local extraction');
         const extraction = JSON.parse(result.message.content);
-        validateExtraction(extraction, text.trim());
+        extractor.validateExtraction(extraction, text.trim());
         return extraction;
     }
     return { model: MODEL, ready: () => healthy,
@@ -36,8 +39,8 @@ function createLocalInterpreter({ fetchImpl = fetch } = {}) {
             return healthy;
         },
         async keepWarm(signal) { await call('generate', { model: MODEL, prompt: '', stream: false, keep_alive: '10m', options: { num_ctx: 4096 } }, signal, 5000); },
-        async extract(text, signal) {
-            try { return await extract(text, signal); }
+        async extract(text, signal, kind = 'gas') {
+            try { return await extract(text, signal, 3500, kind); }
             catch (error) { if (error.code !== 'VOICE_AI_INVALID') healthy = false; throw error; }
         },
     };

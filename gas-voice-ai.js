@@ -1,6 +1,7 @@
 // Outbound-only local inference relay. No hosted-model calls or order persistence.
 const crypto = require('node:crypto');
 const { validateExtraction } = require('./gas-voice-schema');
+const { validateExtraction: validatePosExtraction } = require('./pos-voice-schema');
 const { createWorkerAuthenticator } = require('./gas-voice-worker-auth');
 const fault = (status, code) => Object.assign(new Error('AI ในคอมยังไม่พร้อม ใช้การแยกคำพื้นฐานได้'), { status, code });
 function createGasVoiceAI({ env = process.env, now = Date.now, requestTimeoutMs = 4500,
@@ -8,8 +9,8 @@ function createGasVoiceAI({ env = process.env, now = Date.now, requestTimeoutMs 
     const auth = createWorkerAuthenticator(env.GAS_VOICE_WORKER_PUBLIC_KEY, now);
     const configured = env.GAS_VOICE_AI_ENABLED === 'true' && auth.configured;
     const jobs = new Map(), minutes = new Map();
-    let workerId = null, onlineUntil = 0, waiting = null;
-    const ready = () => configured && workerId !== null && now() < onlineUntil;
+    let workerId = null, onlineUntil = 0, waiting = null, capabilities = ['gas'];
+    const ready = (kind = 'gas') => configured && workerId !== null && now() < onlineUntil && capabilities.includes(kind);
     const offline = () => fault(503, 'VOICE_AI_OFFLINE');
     function settle(job, error, value) {
         if (!jobs.delete(job.id)) return;
@@ -19,18 +20,19 @@ function createGasVoiceAI({ env = process.env, now = Date.now, requestTimeoutMs 
     function dispatch() {
         if (!waiting || !ready()) return;
         const job = [...jobs.values()].find(item => !item.assigned);
-        if (job) { job.assigned = workerId; waiting.finish({ id: job.id, text: job.text }); }
+        if (job) { job.assigned = workerId; waiting.finish({ id: job.id, text: job.text, ...(job.kind === 'pos' ? { kind: 'pos' } : {}) }); }
     }
     return {
-        status: () => ({ enabled: ready(), provider: ready() ? 'local' : 'rules' }),
+        status: (kind = 'gas') => ({ enabled: ready(kind), provider: ready(kind) ? 'local' : 'rules' }),
         authorize: (route, body, headers) => configured && auth.verify(route, body, headers),
-        heartbeat(id, healthy) {
+        heartbeat(id, healthy, supported = ['gas']) {
             if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id) || typeof healthy !== 'boolean') throw fault(400, 'VOICE_WORKER_INVALID');
+            if (!Array.isArray(supported) || !supported.includes('gas') || supported.some(k => !['gas', 'pos'].includes(k))) throw fault(400, 'VOICE_WORKER_INVALID');
             if (id !== workerId || !healthy) {
                 for (const job of [...jobs.values()]) settle(job, offline());
                 waiting?.finish(null);
             }
-            workerId = id; onlineUntil = healthy ? now() + heartbeatTtlMs : 0;
+            workerId = id; capabilities = supported; onlineUntil = healthy ? now() + heartbeatTtlMs : 0;
             dispatch(); return { ready: ready() };
         },
         poll(id, signal) {
@@ -48,12 +50,12 @@ function createGasVoiceAI({ env = process.env, now = Date.now, requestTimeoutMs 
             const job = jobs.get(id);
             if (!job || !job.assigned || job.assigned !== sender || sender !== workerId) throw fault(410, 'VOICE_JOB_EXPIRED');
             if (failed) { settle(job, fault(502, 'VOICE_AI_UNAVAILABLE')); return; }
-            try { settle(job, null, validateExtraction(extraction, job.text)); }
+            try { settle(job, null, (job.kind === 'pos' ? validatePosExtraction : validateExtraction)(extraction, job.text)); }
             catch (error) { settle(job, error); }
         },
-        async parse(text, userId, signal) {
+        async parse(text, userId, signal, kind = 'gas') {
             if (typeof text !== 'string' || !text.trim() || text.length > 1000) throw fault(400, 'VOICE_TEXT_INVALID');
-            if (!ready()) throw offline();
+            if (!ready(kind)) throw offline();
             if (signal?.aborted) throw fault(499, 'VOICE_AI_CANCELLED');
             const minute = Math.floor(now() / 60000);
             for (const [id, entry] of minutes) if (entry.minute !== minute) minutes.delete(id);
@@ -61,7 +63,7 @@ function createGasVoiceAI({ env = process.env, now = Date.now, requestTimeoutMs 
             if (user.count >= 20 || jobs.size >= 2) throw fault(429, 'VOICE_AI_LIMIT');
             user.count++; minutes.set(userId, user);
             return new Promise((resolve, reject) => {
-                const job = { id: crypto.randomUUID(), text: text.trim(), resolve, reject, signal, assigned: null };
+                const job = { id: crypto.randomUUID(), text: text.trim(), kind, resolve, reject, signal, assigned: null };
                 job.cancel = () => settle(job, fault(499, 'VOICE_AI_CANCELLED'));
                 job.timer = setTimeout(() => { onlineUntil = 0; settle(job, fault(504, 'VOICE_AI_TIMEOUT')); }, requestTimeoutMs);
                 jobs.set(job.id, job); signal?.addEventListener('abort', job.cancel, { once: true }); dispatch();
@@ -82,19 +84,21 @@ function registerGasVoiceWorker(app, service) {
         catch (error) { if (!controller.signal.aborted) res.status(error.status || 502).json({ code: error.code || 'VOICE_AI_UNAVAILABLE' }); }
         finally { res.off('close', cancel); }
     });
-    route('heartbeat', body => service.heartbeat(body.workerId, body.ready));
+    route('heartbeat', body => service.heartbeat(body.workerId, body.ready, body.capabilities));
     route('next', async (body, signal) => ({ job: await service.poll(body.workerId, signal) }));
     route('result', body => { service.complete(body.id, body.workerId, body.extraction, body.failed); return { accepted: true }; });
 }
 function registerGasVoiceAI(app, service = createGasVoiceAI()) {
-    app.get('/api/gas/voice/status', (_req, res) => { res.set('Cache-Control', 'no-store'); res.json(service.status()); });
-    app.post('/api/gas/voice/parse', async (req, res) => {
+    for (const kind of ['gas', 'pos']) {
+    app.get(`/api/${kind}/voice/status`, (_req, res) => { res.set('Cache-Control', 'no-store'); res.json(service.status(kind)); });
+    app.post(`/api/${kind}/voice/parse`, async (req, res) => {
         const controller = new AbortController();
         const cancel = () => { if (!res.writableEnded) controller.abort(); };
         res.once('close', cancel);
-        try { const draft = await service.parse(req.body?.text, req.user.id, controller.signal); if (!controller.signal.aborted) res.json({ source: 'local', draft }); }
+        try { const draft = await service.parse(req.body?.text, req.user.id, controller.signal, kind); if (!controller.signal.aborted) res.json({ source: 'local', draft }); }
         catch (error) { if (!controller.signal.aborted) res.status(error.status || 502).json({ code: error.code || 'VOICE_AI_UNAVAILABLE', error: error.message }); }
         finally { res.off('close', cancel); }
     });
+    }
 }
 module.exports = { createGasVoiceAI, registerGasVoiceAI, registerGasVoiceWorker, validateExtraction };
